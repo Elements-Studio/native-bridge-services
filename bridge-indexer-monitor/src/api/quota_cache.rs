@@ -13,7 +13,6 @@
 
 use crate::api::types::{BigIntValue, QuotaResponse};
 use ethers::prelude::Middleware;
-use ethers::providers::{Http, Provider};
 use ethers::types::Address as EthAddress;
 use starcoin_bridge::starcoin_bridge_client::StarcoinClientInner;
 use starcoin_bridge_types::bridge::BridgeChainId;
@@ -286,7 +285,7 @@ impl QuotaCache {
         bridge_address: EthAddress,
         starcoin_chain_id: BridgeChainId,
     ) -> anyhow::Result<u64> {
-        let provider = Provider::<Http>::try_from(rpc_url)?;
+        let provider = crate::api::build_eth_http_provider(rpc_url)?;
         let provider = Arc::new(provider);
 
         // First check if the contract exists at the address
@@ -533,7 +532,8 @@ mod tests {
     async fn test_global_quota_cache() {
         // Test initialization
         let cache1 = init_global_quota_cache();
-        let cache2: Arc<QuotaCache> = get_global_quota_cache().expect("Cache should be initialized");
+        let cache2: Arc<QuotaCache> =
+            get_global_quota_cache().expect("Cache should be initialized");
 
         // Should be the same instance
         assert!(Arc::ptr_eq(&cache1, &cache2));

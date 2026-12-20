@@ -196,14 +196,17 @@ async fn start_api_server(
 
     spawn_fee_cache_init(db, api_state.fee_cache.clone(), eth_rpc, starcoin_rpc_url);
 
+    let status_cache = Arc::clone(&api_state.status_cache);
     let app = create_api_router(api_state);
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!("API server listening on {}", addr);
 
+    let status_handle = status_cache.spawn_refresh_loop();
     Ok(tokio::spawn(async move {
         if let Err(e) = axum::serve(listener, app).await {
             tracing::error!("API server error: {:?}", e);
         }
+        status_handle.abort();
     }))
 }
 

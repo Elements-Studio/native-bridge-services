@@ -240,142 +240,22 @@ async fn health_check() -> impl IntoResponse {
     }))
 }
 
-/// Get bridge paused status for both chains
-/// Returns whether ETH and Starcoin bridges are paused
+/// Get bridge paused status for both chains from the background-refreshed cache.
+///
+/// Returns HTTP 200 when both chains have fresh status (within `max_stale`), and HTTP 503
+/// when any chain is uninitialized or stale past `max_stale` so monitors never silently
+/// treat a dead/misconfigured status RPC as healthy.
 async fn get_bridge_status(
     State(state): State<Arc<ApiState>>,
-) -> Result<Json<BridgeStatusResponse>, ApiErrorResponse> {
-    let mut eth_paused = false;
-    let mut stc_paused = false;
-    let mut errors = Vec::new();
-
-    // Query ETH bridge paused state
-    if !state.eth_rpc_url.is_empty() {
-        match query_eth_paused(&state.eth_rpc_url).await {
-            Ok(paused) => eth_paused = paused,
-            Err(e) => {
-                error!("Failed to query ETH paused state: {}", e);
-                errors.push(format!("ETH: {}", e));
-            }
-        }
+) -> (StatusCode, Json<BridgeStatusResponse>) {
+    let resp = state.status_cache.get_status().await;
+    // Never mask a known pause behind HTTP 503: monitors and the UI discard non-2xx bodies.
+    let status = if resp.errors.is_empty() || resp.eth_paused || resp.stc_paused {
+        StatusCode::OK
     } else {
-        errors.push("ETH: RPC URL not configured".to_string());
-    }
-
-    // Query Starcoin bridge frozen state
-    if !state.starcoin_rpc_url.is_empty() {
-        match query_stc_frozen(&state.starcoin_rpc_url).await {
-            Ok(frozen) => stc_paused = frozen,
-            Err(e) => {
-                error!("Failed to query Starcoin frozen state: {}", e);
-                errors.push(format!("Starcoin: {}", e));
-            }
-        }
-    } else {
-        errors.push("Starcoin: RPC URL not configured".to_string());
-    }
-
-    Ok(Json(BridgeStatusResponse {
-        eth_paused,
-        stc_paused,
-        errors,
-    }))
-}
-
-/// Query ETH bridge paused state via eth_call
-async fn query_eth_paused(rpc_url: &str) -> Result<bool, String> {
-    use serde_json::json;
-
-    // Get bridge address from config (stored in quota cache)
-    let eth_bridge_addr = crate::api::get_global_quota_cache()
-        .map(|c| c.eth_bridge_address())
-        .unwrap_or_default();
-
-    if eth_bridge_addr.is_empty() {
-        return Err("ETH bridge address not configured".to_string());
-    }
-
-    // paused() selector = 0x5c975abb
-    let call_data = "0x5c975abb";
-
-    let client = reqwest::Client::new();
-    let response = client
-        .post(rpc_url)
-        .json(&json!({
-            "jsonrpc": "2.0",
-            "method": "eth_call",
-            "params": [{
-                "to": eth_bridge_addr,
-                "data": call_data
-            }, "latest"],
-            "id": 1
-        }))
-        .send()
-        .await
-        .map_err(|e| format!("HTTP request failed: {}", e))?;
-
-    let result: serde_json::Value = response
-        .json()
-        .await
-        .map_err(|e| format!("Failed to parse response: {}", e))?;
-
-    if let Some(error) = result.get("error") {
-        return Err(format!("RPC error: {}", error));
-    }
-
-    let hex_result = result["result"]
-        .as_str()
-        .ok_or("Missing result field")?;
-
-    // Result is 32 bytes, check if last byte is non-zero
-    let paused = hex_result.ends_with("1");
-    Ok(paused)
-}
-
-/// Query Starcoin bridge frozen state via state.get_resource
-async fn query_stc_frozen(rpc_url: &str) -> Result<bool, String> {
-    use serde_json::json;
-
-    // Get bridge address from config
-    let stc_bridge_addr = crate::api::get_global_quota_cache()
-        .map(|c| c.stc_bridge_address())
-        .unwrap_or_default();
-
-    if stc_bridge_addr.is_empty() {
-        return Err("Starcoin bridge address not configured".to_string());
-    }
-
-    // Query Bridge resource to get is_frozen field
-    let resource_type = format!("{}::Bridge::Bridge", stc_bridge_addr);
-
-    let client = reqwest::Client::new();
-    let response = client
-        .post(rpc_url)
-        .json(&json!({
-            "jsonrpc": "2.0",
-            "method": "state.get_resource",
-            "params": [stc_bridge_addr, resource_type, {"decode": true}],
-            "id": 1
-        }))
-        .send()
-        .await
-        .map_err(|e| format!("HTTP request failed: {}", e))?;
-
-    let result: serde_json::Value = response
-        .json()
-        .await
-        .map_err(|e| format!("Failed to parse response: {}", e))?;
-
-    if let Some(error) = result.get("error") {
-        return Err(format!("RPC error: {}", error));
-    }
-
-    // Extract is_frozen from decoded Bridge resource
-    let is_frozen = result["result"]["json"]["is_frozen"]
-        .as_bool()
-        .unwrap_or(false);
-
-    Ok(is_frozen)
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    (status, Json(resp))
 }
 
 /// Get current indexer watermarks for both chains

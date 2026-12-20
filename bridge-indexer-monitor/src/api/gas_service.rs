@@ -27,7 +27,7 @@ pub struct GasQueryConfig {
 
 /// Query gas usage for a transaction from ETH chain
 pub async fn query_eth_gas(rpc_url: &str, tx_hash: &str) -> Option<i64> {
-    let provider = match ethers::providers::Provider::<ethers::providers::Http>::try_from(rpc_url) {
+    let provider = match crate::api::build_eth_http_provider(rpc_url) {
         Ok(p) => p,
         Err(e) => {
             warn!("Failed to create ETH provider: {:?}", e);
@@ -55,7 +55,7 @@ pub async fn query_eth_gas(rpc_url: &str, tx_hash: &str) -> Option<i64> {
 
 /// Query gas usage for a transaction from Starcoin chain
 pub async fn query_starcoin_gas(rpc_url: &str, tx_hash: &str) -> Option<i64> {
-    let client = reqwest::Client::new();
+    let client = crate::api::shared_api_http_client();
     let payload = serde_json::json!({
         "jsonrpc": "2.0",
         "method": "chain.get_transaction_info",
