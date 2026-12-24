@@ -137,7 +137,7 @@ module Bridge::Treasury {
     }
 
 
-    public(friend) fun register_foreign_token<T: store>(
+    public fun register_foreign_token<T: store>(
         self: &mut BridgeTreasury,
         bridge_admin: &signer,
         mint_cap: Token::MintCapability<T>,
@@ -166,7 +166,7 @@ module Bridge::Treasury {
         });
     }
 
-    public(friend) fun add_new_token(
+    public fun add_new_token(
         self: &mut BridgeTreasury,
         token_name: vector<u8>,
         token_id: u8,
@@ -211,7 +211,7 @@ module Bridge::Treasury {
         Token::mint_with_capability<T>(&tt.mint_cap, (amount as u128))
     }
 
-    public(friend) fun update_asset_notional_price(
+    public fun update_asset_notional_price(
         self: &mut BridgeTreasury,
         token_id: u8,
         new_usd_price: u64,

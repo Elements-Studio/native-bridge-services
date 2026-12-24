@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
 module Bridge::Committee {
-    friend Bridge::Bridge;
 
     use Bridge::Crypto;
     use Bridge::EcdsaK1;
@@ -149,7 +148,7 @@ module Bridge::Committee {
     }
 
     // This function applys the blocklist to the committee members, we won't need to run this very often so this is not gas optimised.
-    public(friend) fun execute_blocklist(self: &mut BridgeCommittee, blocklist: Blocklist) acquires EventHandlePod {
+    public fun execute_blocklist(self: &mut BridgeCommittee, blocklist: Blocklist) acquires EventHandlePod {
         let blocklisted = Message::blocklist_type(&blocklist) != 1;
         let eth_addresses = Message::blocklist_validator_addresses(&blocklist);
         let list_len = Vector::length(eth_addresses);
@@ -243,7 +242,7 @@ module Bridge::Committee {
 
     /// Initialize committee with a single member (for dev/test).
     /// Only Bridge admin can call this.
-    public(friend) fun init_committee(
+    public fun init_committee(
         self: &mut BridgeCommittee,
         bridge_pubkey_bytes: vector<u8>,
         voting_power: u64,
@@ -260,7 +259,7 @@ module Bridge::Committee {
 
     /// Initialize committee with exactly 4 members in a single call.
     /// This is a convenience function for local dev/test with multi-validator setup.
-    public(friend) fun init_committee_four(
+    public fun init_committee_four(
         self: &mut BridgeCommittee,
         pubkey1: vector<u8>, power1: u64, url1: vector<u8>,
         pubkey2: vector<u8>, power2: u64, url2: vector<u8>,
@@ -283,7 +282,7 @@ module Bridge::Committee {
     /// Accepts pubkey in either format:
     /// - 64 bytes: raw pubkey (x, y coordinates)
     /// - 65 bytes: uncompressed pubkey with 0x04 prefix
-    public(friend) fun add_member(
+    public fun add_member(
         self: &mut BridgeCommittee,
         bridge_pubkey_bytes: vector<u8>,
         voting_power: u64,
