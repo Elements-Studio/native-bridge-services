@@ -2,9 +2,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
 module Bridge::Limiter {
-    friend Bridge::Bridge;
-    #[test_only]
-    friend Bridge::LimiterTests;
     use Bridge::ChainIDs::{Self, BridgeRoute};
     use Bridge::Treasury;
     use Bridge::Treasury::BridgeTreasury;
@@ -84,7 +81,7 @@ module Bridge::Limiter {
         let TransferLimiter { transfer_limits: _, transfer_records: _ } = limitter;
     }
 
-    public(friend) fun check_and_record_sending_transfer<T: store>(
+    public fun check_and_record_sending_transfer<T: store>(
         self: &mut TransferLimiter,
         treasury: &BridgeTreasury,
         clock_timestamp_ms: u64,
@@ -145,7 +142,7 @@ module Bridge::Limiter {
     }
 
 
-    public(friend) fun update_route_limit(
+    public fun update_route_limit(
         self: &mut TransferLimiter,
         route: &BridgeRoute,
         new_usd_limit: u64,
