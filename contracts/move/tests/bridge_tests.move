@@ -230,7 +230,13 @@ module Bridge::BridgeTests {
     fun test_execute_send_token(bridge_admin: &signer) {
         let env = create_env(ChainIDs::starcoin_testnet());
         let bridge = BridgeEnv::create_bridge_default(&mut env, bridge_admin);
-        let btc = BridgeEnv::get_btc(&mut env, 1);
+        // Set realistic 8dp USD notional price ($50,000) matching mainnet setup_btc_token
+        Treasury::update_asset_notional_price_for_testing(
+            Bridge::inner_treasury_mut(Bridge::test_load_inner_mut(&mut bridge)),
+            btc_id(),
+            5000000000000,
+        );
+        let btc = BridgeEnv::get_btc(&mut env, 1000000); // 0.001 BTC = $50
         let eth_address = x"0000000000000000000000000000000000000000";
 
         BridgeEnv::send_token(&mut env, &mut bridge, @0xABCD, ChainIDs::eth_sepolia(), eth_address, btc);
@@ -770,6 +776,138 @@ module Bridge::BridgeTests {
         assert!(seq_after_second == 2, 2);
 
         // Cleanup
+        Bridge::destroy_for_testing(bridge);
+        BridgeEnv::destroy_env(env);
+    }
+
+    #[test(bridge_admin = @Bridge), expected_failure(abort_code = Bridge::Bridge::ETokenAmountBelowMinimum)]
+    fun test_execute_send_token_below_minimum_aborts(bridge_admin: &signer) {
+        let env = create_env(ChainIDs::starcoin_testnet());
+        let bridge = BridgeEnv::create_bridge_default(&mut env, bridge_admin);
+        let dust_btc = BridgeEnv::get_btc(&mut env, 1);
+        let eth_address = x"0000000000000000000000000000000000000000";
+
+        BridgeEnv::send_token(&mut env, &mut bridge, @0xABCD, ChainIDs::eth_sepolia(), eth_address, dust_btc);
+
+        abort TEST_DONE
+    }
+
+    #[test(bridge_admin = @Bridge)]
+    fun test_send_token_uses_records_v2_not_bridge_inner(bridge_admin: &signer) {
+        let env = create_env(ChainIDs::starcoin_testnet());
+        let bridge = BridgeEnv::create_bridge_default(&mut env, bridge_admin);
+        Treasury::update_asset_notional_price_for_testing(
+            Bridge::inner_treasury_mut(Bridge::test_load_inner_mut(&mut bridge)),
+            btc_id(),
+            5000000000000,
+        );
+        let btc = BridgeEnv::get_btc(&mut env, 1000000); // 0.001 BTC = $50
+        let eth_address = x"0000000000000000000000000000000000000000";
+
+        BridgeEnv::send_token(&mut env, &mut bridge, @0xABCD, ChainIDs::eth_sepolia(), eth_address, btc);
+
+        // New transfer record must live in BridgeRecordsV2, keeping BridgeInner map untouched.
+        assert!(SimpleMap::length(Bridge::inner_token_transfer_records(Bridge::test_load_inner(&bridge))) == 0, 1);
+        assert!(
+            Bridge::test_get_token_transfer_action_status(&mut bridge, ChainIDs::starcoin_testnet(), 0)
+                == transfer_status_pending(),
+            2
+        );
+
+        Bridge::destroy_for_testing(bridge);
+        BridgeEnv::destroy_env(env);
+    }
+
+    #[test(genesis = @0x1, bridge_admin = @Bridge)]
+    fun test_legacy_bridge_inner_record_readable_and_replay_protected(
+        genesis: &signer,
+        bridge_admin: &signer,
+    ) {
+        StarcoinFramework::Timestamp::initialize(genesis, 1000000);
+        let env = create_env(ChainIDs::starcoin_testnet());
+        let bridge = BridgeEnv::create_bridge_default(&mut env, bridge_admin);
+
+        let message = Message::create_token_bridge_message(
+            ChainIDs::eth_sepolia(),
+            42,
+            x"0000000000000000000000000000000000001234",
+            ChainIDs::starcoin_testnet(),
+            BCS::to_bytes(&@0xABCD),
+            eth_id(),
+            10000000,
+        );
+        let key = Message::key(&message);
+        let legacy_record = new_bridge_record_for_testing(
+            message,
+            Option::some(Vector::empty<vector<u8>>()),
+            false,
+        );
+        SimpleMap::add(
+            Bridge::inner_token_transfer_records_mut(Bridge::test_load_inner_mut(&mut bridge)),
+            key,
+            legacy_record,
+        );
+
+        // Legacy record in BridgeInner must be visible and replay-protected on re-approval.
+        assert!(
+            Bridge::test_get_token_transfer_action_status(&mut bridge, ChainIDs::eth_sepolia(), 42)
+                == transfer_status_approved(),
+            1
+        );
+        Bridge::approve_token_transfer_for_testing(&mut bridge, message);
+        assert!(
+            Bridge::test_get_token_transfer_action_status(&mut bridge, ChainIDs::eth_sepolia(), 42)
+                == transfer_status_approved(),
+            2
+        );
+
+        Bridge::destroy_for_testing(bridge);
+        BridgeEnv::destroy_env(env);
+    }
+
+    #[test(bridge_admin = @Bridge), expected_failure(abort_code = Bridge::Bridge::ETokenAmountBelowMinimum)]
+    fun test_execute_send_token_just_below_ten_usd_aborts(bridge_admin: &signer) {
+        let env = create_env(ChainIDs::starcoin_testnet());
+        let bridge = BridgeEnv::create_bridge_default(&mut env, bridge_admin);
+        // BTC notional = $50,000 (8dp), 9 decimals: 200,000 raw = $10.00, 199,999 raw = $9.99995
+        Treasury::update_asset_notional_price_for_testing(
+            Bridge::inner_treasury_mut(Bridge::test_load_inner_mut(&mut bridge)),
+            btc_id(),
+            5000000000000,
+        );
+        let btc = BridgeEnv::get_btc(&mut env, 199999);
+        let eth_address = x"0000000000000000000000000000000000000000";
+
+        BridgeEnv::send_token(&mut env, &mut bridge, @0xABCD, ChainIDs::eth_sepolia(), eth_address, btc);
+
+        abort TEST_DONE
+    }
+
+    #[test(bridge_admin = @Bridge)]
+    fun test_execute_send_token_exact_ten_usd_passes(bridge_admin: &signer) {
+        let env = create_env(ChainIDs::starcoin_testnet());
+        let bridge = BridgeEnv::create_bridge_default(&mut env, bridge_admin);
+        // BTC notional = $50,000 (8dp), 9 decimals: 200,000 raw = exact $10.00
+        Treasury::update_asset_notional_price_for_testing(
+            Bridge::inner_treasury_mut(Bridge::test_load_inner_mut(&mut bridge)),
+            btc_id(),
+            5000000000000,
+        );
+        let btc = BridgeEnv::get_btc(&mut env, 200000);
+        let eth_address = x"0000000000000000000000000000000000000000";
+
+        BridgeEnv::send_token(&mut env, &mut bridge, @0xABCD, ChainIDs::eth_sepolia(), eth_address, btc);
+
+        Bridge::destroy_for_testing(bridge);
+        BridgeEnv::destroy_env(env);
+    }
+
+    #[test(bridge_admin = @Bridge)]
+    fun test_init_records_v2_is_idempotent(bridge_admin: signer) {
+        let env = create_env(ChainIDs::starcoin_testnet());
+        let bridge = BridgeEnv::create_bridge_default(&mut env, &bridge_admin);
+        // Second call via entry function must succeed as a no-op
+        Bridge::init_records_v2(bridge_admin);
         Bridge::destroy_for_testing(bridge);
         BridgeEnv::destroy_env(env);
     }

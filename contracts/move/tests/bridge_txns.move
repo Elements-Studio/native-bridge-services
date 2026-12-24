@@ -588,8 +588,15 @@ module Bridge::BridgeTxns {
     fun test_starcoin_initiated_send_creates_pending(genesis: signer, bridge_admin: signer) {
         let (env, bridge) = setup_test_with_genesis(&genesis, &bridge_admin);
 
-        // Get some ETH from the vault
-        let eth_token = BridgeEnv::get_eth(&mut env, 1000);
+        // Set realistic 8dp USD notional price ($3,000) matching mainnet setup_eth_token
+        Bridge::Treasury::update_asset_notional_price_for_testing(
+            Bridge::inner_treasury_mut(Bridge::test_load_inner_mut(&mut bridge)),
+            BridgeEnv::eth_id(),
+            300000000000,
+        );
+
+        // Get some ETH from the vault (0.01 ETH = $30, above MIN_SEND_USD_AMOUNT = $10)
+        let eth_token = BridgeEnv::get_eth(&mut env, 10000000);
         let eth_address = x"0000000000000000000000000000000000001234";
 
         // Send token - creates pending record with source_chain = StarcoinCustom

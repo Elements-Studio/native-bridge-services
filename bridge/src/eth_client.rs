@@ -25,6 +25,9 @@ const LOCAL_CHAIN_ID: u64 = 31337;
 pub struct EthClient<P> {
     provider: Provider<P>,
     contract_addresses: HashSet<EthAddress>,
+    /// When set, `EthStarcoinBridgeEvents` (such as `TokensDeposited`) are only accepted
+    /// if emitted by this exact bridge proxy contract address.
+    bridge_proxy_address: Option<EthAddress>,
     /// Expected chain ID for validation
     expected_chain_id: Option<u64>,
     /// Finality checker for determining block finality
@@ -105,6 +108,7 @@ impl EthClient<MeteredEthHttpProvier> {
         let self_ = Self {
             provider,
             contract_addresses,
+            bridge_proxy_address: None,
             expected_chain_id,
             finality_checker,
         };
@@ -154,6 +158,7 @@ impl EthClient<EthMockProvider> {
         Self {
             provider,
             contract_addresses,
+            bridge_proxy_address: None,
             expected_chain_id: None,
             finality_checker,
         }
@@ -172,6 +177,7 @@ impl EthClient<EthMockProvider> {
         Self {
             provider,
             contract_addresses,
+            bridge_proxy_address: None,
             expected_chain_id: None,
             finality_checker,
         }
@@ -182,6 +188,11 @@ impl<P> EthClient<P>
 where
     P: JsonRpcClient + 'static,
 {
+    pub fn with_bridge_proxy_address(mut self, bridge_proxy_address: EthAddress) -> Self {
+        self.bridge_proxy_address = Some(bridge_proxy_address);
+        self
+    }
+
     pub async fn get_chain_id(&self) -> Result<u64, anyhow::Error> {
         let chain_id = self.provider.get_chainid().await?;
         Ok(chain_id.as_u64())
@@ -248,6 +259,24 @@ where
                 );
                 BridgeError::TxNotFound
             })?;
+        if receipt.transaction_hash != tx_hash {
+            tracing::error!(
+                "[EthClient] ❌ Receipt transaction_hash mismatch: requested={:?}, got={:?}",
+                tx_hash,
+                receipt.transaction_hash
+            );
+            return Err(BridgeError::ProviderError(
+                "Provider returned receipt for mismatched transaction hash".into(),
+            ));
+        }
+        if receipt.status != Some(ethers::types::U64::from(1)) {
+            tracing::warn!(
+                "[EthClient] ❌ Origin ETH tx did not succeed: tx_hash={:?}, status={:?}",
+                tx_hash,
+                receipt.status
+            );
+            return Err(BridgeError::OriginTxFailed);
+        }
         let receipt_block_num = receipt.block_number.ok_or(BridgeError::ProviderError(
             "Provider returns log without block_number".into(),
         ))?;
@@ -289,6 +318,38 @@ where
             .get(event_idx as usize)
             .ok_or(BridgeError::NoBridgeEventsInTxPosition)?;
 
+        if log.removed == Some(true) {
+            tracing::warn!(
+                "[EthClient] ❌ Log marked as removed: tx_hash={:?}, event_idx={}",
+                tx_hash,
+                event_idx
+            );
+            return Err(BridgeError::ProviderError(
+                "Log marked as removed in finalized receipt".into(),
+            ));
+        }
+        if log.block_number != Some(receipt_block_num) {
+            tracing::error!(
+                "[EthClient] ❌ Log block_number mismatch: tx_hash={:?}, receipt_block={}, log_block={:?}",
+                tx_hash,
+                receipt_block_num,
+                log.block_number
+            );
+            return Err(BridgeError::ProviderError(
+                "Log block_number does not match receipt block_number".into(),
+            ));
+        }
+        if log.transaction_hash != Some(tx_hash) {
+            tracing::error!(
+                "[EthClient] ❌ Log transaction_hash mismatch: requested={:?}, log_tx_hash={:?}",
+                tx_hash,
+                log.transaction_hash
+            );
+            return Err(BridgeError::ProviderError(
+                "Log transaction_hash does not match requested tx_hash".into(),
+            ));
+        }
+
         tracing::info!(
             "[EthClient] Found log at event_idx={}: address={:?}, topics={:?}, data_len={}",
             event_idx,
@@ -315,6 +376,18 @@ where
         };
         let bridge_event = EthBridgeEvent::try_from_eth_log(&eth_log)
             .ok_or(BridgeError::NoBridgeEventsInTxPosition)?;
+        if matches!(bridge_event, EthBridgeEvent::EthStarcoinBridgeEvents(_)) {
+            if let Some(proxy) = self.bridge_proxy_address {
+                if log.address != proxy {
+                    tracing::warn!(
+                        "[EthClient] ❌ Bridge transfer event emitted by non-proxy contract: log.address={:?}, expected_proxy={:?}",
+                        log.address,
+                        proxy
+                    );
+                    return Err(BridgeError::BridgeEventInUnrecognizedEthContract);
+                }
+            }
+        }
         tracing::info!(
             "[EthClient] ✅ Parsed bridge event successfully: tx_hash={:?}, event_idx={}, event_type={:?}",
             tx_hash, event_idx, std::any::type_name_of_val(&bridge_event)
@@ -483,6 +556,24 @@ where
                 log
             )))?;
 
+        if receipt.transaction_hash != tx_hash {
+            tracing::error!(
+                "[EthClient] ❌ Receipt transaction_hash mismatch: requested={:?}, got={:?}",
+                tx_hash,
+                receipt.transaction_hash
+            );
+            return Err(BridgeError::ProviderError(
+                "Provider returned receipt for mismatched transaction hash".into(),
+            ));
+        }
+        if receipt.status != Some(ethers::types::U64::from(1)) {
+            tracing::warn!(
+                "[EthClient] ❌ Origin ETH tx did not succeed: tx_hash={:?}, status={:?}",
+                tx_hash,
+                receipt.status
+            );
+            return Err(BridgeError::OriginTxFailed);
+        }
         let receipt_block_num = receipt.block_number.ok_or(BridgeError::ProviderError(
             "Provider returns log without block_number".into(),
         ))?;
@@ -545,13 +636,17 @@ mod tests {
             block_number: Some(U64::from(778)),
             ..Default::default()
         };
-        let (good_log, bridge_action) = get_test_log_and_action(EthAddress::zero(), eth_tx_hash, 1);
+        let (mut good_log, bridge_action) =
+            get_test_log_and_action(EthAddress::zero(), eth_tx_hash, 1);
+        good_log.block_number = log.block_number;
         // Mocks `eth_getTransactionReceipt` to return `log` and `good_log` in order
         mock_provider
             .add_response::<[TxHash; 1], TransactionReceipt, TransactionReceipt>(
                 "eth_getTransactionReceipt",
                 [log.transaction_hash.unwrap()],
                 TransactionReceipt {
+                    transaction_hash: eth_tx_hash,
+                    status: Some(U64::from(1)),
                     block_number: log.block_number,
                     logs: vec![log, good_log],
                     ..Default::default()
@@ -632,6 +727,8 @@ mod tests {
                 "eth_getTransactionReceipt",
                 [log.transaction_hash.unwrap()],
                 TransactionReceipt {
+                    transaction_hash: eth_tx_hash,
+                    status: Some(U64::from(1)),
                     block_number: log.block_number,
                     logs: vec![log],
                     ..Default::default()
@@ -645,7 +742,7 @@ mod tests {
             .unwrap_err();
         match error {
             BridgeError::BridgeEventInUnrecognizedEthContract => {}
-            _ => panic!("expected TxNotFinalized"),
+            _ => panic!("expected BridgeEventInUnrecognizedEthContract"),
         };
 
         // Ok if emitted from the right contract
@@ -656,6 +753,8 @@ mod tests {
                 "eth_getTransactionReceipt",
                 [log.transaction_hash.unwrap()],
                 TransactionReceipt {
+                    transaction_hash: eth_tx_hash,
+                    status: Some(U64::from(1)),
                     block_number: log.block_number,
                     logs: vec![log],
                     ..Default::default()
@@ -667,6 +766,185 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(action, bridge_action);
+    }
+
+    #[tokio::test]
+    async fn test_get_finalized_bridge_action_rejects_reverted_and_malformed_receipts() {
+        telemetry_subscribers::init_for_testing();
+        let registry = Registry::new();
+        starcoin_metrics::init_metrics(&registry);
+        let mock_provider = EthMockProvider::new();
+        mock_last_finalized_block(&mock_provider, 777);
+
+        let proxy = EthAddress::repeat_byte(6);
+        let other_known = EthAddress::repeat_byte(7);
+        let client = EthClient::new_mocked(
+            mock_provider.clone(),
+            HashSet::from_iter(vec![proxy, other_known]),
+        )
+        .with_bridge_proxy_address(proxy);
+
+        // 1. Reverted tx (status = 0)
+        let tx_reverted = TxHash::random();
+        let (log, _) = get_test_log_and_action(proxy, tx_reverted, 0);
+        mock_provider
+            .add_response::<[TxHash; 1], TransactionReceipt, TransactionReceipt>(
+                "eth_getTransactionReceipt",
+                [tx_reverted],
+                TransactionReceipt {
+                    transaction_hash: tx_reverted,
+                    status: Some(U64::from(0)),
+                    block_number: log.block_number,
+                    logs: vec![log],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(matches!(
+            client
+                .get_finalized_bridge_action_maybe(tx_reverted, 0)
+                .await,
+            Err(BridgeError::OriginTxFailed)
+        ));
+
+        // 2. Missing status (None)
+        let tx_no_status = TxHash::random();
+        let (log, _) = get_test_log_and_action(proxy, tx_no_status, 0);
+        mock_provider
+            .add_response::<[TxHash; 1], TransactionReceipt, TransactionReceipt>(
+                "eth_getTransactionReceipt",
+                [tx_no_status],
+                TransactionReceipt {
+                    transaction_hash: tx_no_status,
+                    status: None,
+                    block_number: log.block_number,
+                    logs: vec![log],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(matches!(
+            client
+                .get_finalized_bridge_action_maybe(tx_no_status, 0)
+                .await,
+            Err(BridgeError::OriginTxFailed)
+        ));
+
+        // 3. Mismatched receipt.transaction_hash
+        let tx_mismatch = TxHash::random();
+        let (log, _) = get_test_log_and_action(proxy, tx_mismatch, 0);
+        mock_provider
+            .add_response::<[TxHash; 1], TransactionReceipt, TransactionReceipt>(
+                "eth_getTransactionReceipt",
+                [tx_mismatch],
+                TransactionReceipt {
+                    transaction_hash: TxHash::random(),
+                    status: Some(U64::from(1)),
+                    block_number: log.block_number,
+                    logs: vec![log],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(matches!(
+            client
+                .get_finalized_bridge_action_maybe(tx_mismatch, 0)
+                .await,
+            Err(BridgeError::ProviderError(_))
+        ));
+
+        // 4. Log marked removed = Some(true)
+        let tx_removed = TxHash::random();
+        let (mut log, _) = get_test_log_and_action(proxy, tx_removed, 0);
+        log.removed = Some(true);
+        mock_provider
+            .add_response::<[TxHash; 1], TransactionReceipt, TransactionReceipt>(
+                "eth_getTransactionReceipt",
+                [tx_removed],
+                TransactionReceipt {
+                    transaction_hash: tx_removed,
+                    status: Some(U64::from(1)),
+                    block_number: log.block_number,
+                    logs: vec![log],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(matches!(
+            client
+                .get_finalized_bridge_action_maybe(tx_removed, 0)
+                .await,
+            Err(BridgeError::ProviderError(_))
+        ));
+
+        // 5. Log block_number != receipt.block_number
+        let tx_blk_mismatch = TxHash::random();
+        let (mut log, _) = get_test_log_and_action(proxy, tx_blk_mismatch, 0);
+        log.block_number = Some(U64::from(2));
+        mock_provider
+            .add_response::<[TxHash; 1], TransactionReceipt, TransactionReceipt>(
+                "eth_getTransactionReceipt",
+                [tx_blk_mismatch],
+                TransactionReceipt {
+                    transaction_hash: tx_blk_mismatch,
+                    status: Some(U64::from(1)),
+                    block_number: Some(U64::from(1)),
+                    logs: vec![log],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(matches!(
+            client
+                .get_finalized_bridge_action_maybe(tx_blk_mismatch, 0)
+                .await,
+            Err(BridgeError::ProviderError(_))
+        ));
+
+        // 6. TokensDeposited emitted by non-proxy contract (e.g. vault/committee) is rejected
+        let tx_non_proxy = TxHash::random();
+        let (log, _) = get_test_log_and_action(other_known, tx_non_proxy, 0);
+        mock_provider
+            .add_response::<[TxHash; 1], TransactionReceipt, TransactionReceipt>(
+                "eth_getTransactionReceipt",
+                [tx_non_proxy],
+                TransactionReceipt {
+                    transaction_hash: tx_non_proxy,
+                    status: Some(U64::from(1)),
+                    block_number: log.block_number,
+                    logs: vec![log],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(matches!(
+            client
+                .get_finalized_bridge_action_maybe(tx_non_proxy, 0)
+                .await,
+            Err(BridgeError::BridgeEventInUnrecognizedEthContract)
+        ));
+
+        // 7. TokensDeposited emitted by exact proxy succeeds
+        let tx_ok = TxHash::random();
+        let (log, expected) = get_test_log_and_action(proxy, tx_ok, 0);
+        mock_provider
+            .add_response::<[TxHash; 1], TransactionReceipt, TransactionReceipt>(
+                "eth_getTransactionReceipt",
+                [tx_ok],
+                TransactionReceipt {
+                    transaction_hash: tx_ok,
+                    status: Some(U64::from(1)),
+                    block_number: log.block_number,
+                    logs: vec![log],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let action = client
+            .get_finalized_bridge_action_maybe(tx_ok, 0)
+            .await
+            .unwrap();
+        assert_eq!(action, expected);
     }
 
     #[tokio::test]

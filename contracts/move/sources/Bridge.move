@@ -91,6 +91,13 @@ module Bridge::Bridge {
         approved_at_ms: u64,
     }
 
+    /// Sibling storage for transfer records outside the core Bridge resource.
+    /// Keeps Bridge resource size bounded so governance and emergency pause
+    /// operations cannot be blocked by transfer record growth.
+    struct BridgeRecordsV2 has key {
+        records: SimpleMap<BridgeMessageKey, BridgeRecord>,
+    }
+
     const EUnexpectedMessageType: u64 = 0;
     const EUnauthorisedClaim: u64 = 1;
     const EMalformedMessageError: u64 = 2;
@@ -115,8 +122,11 @@ module Bridge::Bridge {
     const ETokenAlreadyRegistered: u64 = 21;
     const ECommitteeAlreadyInitialized: u64 = 22;
     const EClaimDelayNotPassed: u64 = 23;
+    const ETokenAmountBelowMinimum: u64 = 24;
 
     const CURRENT_VERSION: u64 = 1;
+    /// Minimum outbound send value in 8-decimal USD ($10.00) to prevent dust storage DoS.
+    const MIN_SEND_USD_AMOUNT: u128 = 1000000000;
 
 
     struct TokenTransferApproved has copy, drop, store {
@@ -191,12 +201,29 @@ module Bridge::Bridge {
         };
 
         Self::initial_event(bridge_admin);
+        Self::init_records_v2_internal(bridge_admin);
         Treasury::initialize(bridge_admin);
 
         move_to(bridge_admin, Bridge {
             id: Signer::address_of(bridge_admin),
             inner: bridge_inner,
         });
+    }
+
+    /// Initialize sibling transfer records storage outside the core Bridge resource.
+    /// Idempotent: safe to call after an in-place upgrade or during fresh initialization.
+    public entry fun init_records_v2(bridge_admin: signer) {
+        assert!(Signer::address_of(&bridge_admin) == @Bridge, ENotSystemAddress);
+        Self::init_records_v2_internal(&bridge_admin);
+    }
+
+    fun init_records_v2_internal(bridge_admin: &signer) {
+        assert!(Signer::address_of(bridge_admin) == @Bridge, ENotSystemAddress);
+        if (!exists<BridgeRecordsV2>(@Bridge)) {
+            move_to(bridge_admin, BridgeRecordsV2 {
+                records: SimpleMap::create(),
+            });
+        };
     }
 
     //////////////////////////////////////////////////////
@@ -256,7 +283,7 @@ module Bridge::Bridge {
         token_type: u8,
         amount: u64,
         signature: vector<u8>,
-    ) acquires Bridge, EventHandlePod {
+    ) acquires Bridge, EventHandlePod, BridgeRecordsV2 {
         let message = Message::create_token_bridge_message(
             source_chain,
             seq_num,
@@ -283,7 +310,7 @@ module Bridge::Bridge {
         amount: u64,
         sig1: vector<u8>,
         sig2: vector<u8>,
-    ) acquires Bridge, EventHandlePod {
+    ) acquires Bridge, EventHandlePod, BridgeRecordsV2 {
         let message = Message::create_token_bridge_message(
             source_chain,
             seq_num,
@@ -313,7 +340,7 @@ module Bridge::Bridge {
         sig1: vector<u8>,
         sig2: vector<u8>,
         sig3: vector<u8>,
-    ) acquires Bridge, EventHandlePod {
+    ) acquires Bridge, EventHandlePod, BridgeRecordsV2 {
         let message = Message::create_token_bridge_message(
             source_chain,
             seq_num,
@@ -337,7 +364,7 @@ module Bridge::Bridge {
         clock_timestamp_ms: u64,
         source_chain: u8,
         bridge_seq_num: u64,
-    ) acquires Bridge, EventHandlePod {
+    ) acquires Bridge, EventHandlePod, BridgeRecordsV2 {
         use Bridge::ETH::ETH;
         let bridge = borrow_global_mut<Bridge>(@Bridge);
         claim_and_transfer_token<ETH>(bridge, clock_timestamp_ms, source_chain, bridge_seq_num);
@@ -349,7 +376,7 @@ module Bridge::Bridge {
         clock_timestamp_ms: u64,
         source_chain: u8,
         bridge_seq_num: u64,
-    ) acquires Bridge, EventHandlePod {
+    ) acquires Bridge, EventHandlePod, BridgeRecordsV2 {
         use Bridge::BTC::BTC;
         let bridge = borrow_global_mut<Bridge>(@Bridge);
         claim_and_transfer_token<BTC>(bridge, clock_timestamp_ms, source_chain, bridge_seq_num);
@@ -361,7 +388,7 @@ module Bridge::Bridge {
         clock_timestamp_ms: u64,
         source_chain: u8,
         bridge_seq_num: u64,
-    ) acquires Bridge, EventHandlePod {
+    ) acquires Bridge, EventHandlePod, BridgeRecordsV2 {
         use Bridge::USDC::USDC;
         let bridge = borrow_global_mut<Bridge>(@Bridge);
         claim_and_transfer_token<USDC>(bridge, clock_timestamp_ms, source_chain, bridge_seq_num);
@@ -373,7 +400,7 @@ module Bridge::Bridge {
         clock_timestamp_ms: u64,
         source_chain: u8,
         bridge_seq_num: u64,
-    ) acquires Bridge, EventHandlePod {
+    ) acquires Bridge, EventHandlePod, BridgeRecordsV2 {
         use Bridge::USDT::USDT;
         let bridge = borrow_global_mut<Bridge>(@Bridge);
         claim_and_transfer_token<USDT>(bridge, clock_timestamp_ms, source_chain, bridge_seq_num);
@@ -385,7 +412,7 @@ module Bridge::Bridge {
         target_chain: u8,
         target_address: vector<u8>,
         amount: u128,
-    ) acquires Bridge, EventHandlePod {
+    ) acquires Bridge, EventHandlePod, BridgeRecordsV2 {
         use Bridge::ETH::ETH;
         let sender_addr = Signer::address_of(&sender);
         let token = Account::withdraw<ETH>(&sender, amount);
@@ -399,7 +426,7 @@ module Bridge::Bridge {
         target_chain: u8,
         target_address: vector<u8>,
         amount: u128,
-    ) acquires Bridge, EventHandlePod {
+    ) acquires Bridge, EventHandlePod, BridgeRecordsV2 {
         use Bridge::BTC::BTC;
         let sender_addr = Signer::address_of(&sender);
         let token = Account::withdraw<BTC>(&sender, amount);
@@ -413,7 +440,7 @@ module Bridge::Bridge {
         target_chain: u8,
         target_address: vector<u8>,
         amount: u128,
-    ) acquires Bridge, EventHandlePod {
+    ) acquires Bridge, EventHandlePod, BridgeRecordsV2 {
         use Bridge::USDC::USDC;
         let sender_addr = Signer::address_of(&sender);
         let token = Account::withdraw<USDC>(&sender, amount);
@@ -427,7 +454,7 @@ module Bridge::Bridge {
         target_chain: u8,
         target_address: vector<u8>,
         amount: u128,
-    ) acquires Bridge, EventHandlePod {
+    ) acquires Bridge, EventHandlePod, BridgeRecordsV2 {
         use Bridge::USDT::USDT;
         let sender_addr = Signer::address_of(&sender);
         let token = Account::withdraw<USDT>(&sender, amount);
@@ -616,7 +643,7 @@ module Bridge::Bridge {
         target_chain: u8,
         target_address: vector<u8>,
         token: Token::Token<T>,
-    ) acquires EventHandlePod {
+    ) acquires EventHandlePod, BridgeRecordsV2 {
         let inner = load_inner_mut(bridge);
         assert!(!inner.paused, EBridgeUnavailable);
         assert!(ChainIDs::is_valid_route(inner.chain_id, target_chain), EInvalidBridgeRoute);
@@ -627,6 +654,12 @@ module Bridge::Bridge {
         let token_amount = (Token::value(&token) as u64);
         assert!(token_amount > 0, ETokenValueIsZero);
         assert!(token_amount < Limiter::default_transfer_limit(), ESendTokenExceedLimiter);
+
+        // Enforce minimum USD value ($10.00 at 8dp) to prevent dust storage DoS.
+        let notional_value = (Treasury::notional_value<T>(&inner.treasury) as u128);
+        let decimal_multiplier = (Treasury::decimal_multiplier<T>(&inner.treasury) as u128);
+        let usd_value = (notional_value * (token_amount as u128)) / decimal_multiplier;
+        assert!(usd_value >= MIN_SEND_USD_AMOUNT, ETokenAmountBelowMinimum);
 
         // create bridge message
         let message = Message::create_token_bridge_message(
@@ -642,16 +675,20 @@ module Bridge::Bridge {
         // burn / escrow token, unsupported coins will fail in this step
         Treasury::burn(token);
 
-        // Store pending bridge request
-        SimpleMap::add(&mut inner.token_transfer_records,
-            Message::key(&message),
-            BridgeRecord {
-                message,
-                verified_signatures: Option::none(),
-                claimed: false,
-                approved_at_ms: 0, // Not approved yet
-            }
-        );
+        // Store pending bridge request in sibling BridgeRecordsV2 when initialized
+        let message_key = Message::key(&message);
+        let record = BridgeRecord {
+            message,
+            verified_signatures: Option::none(),
+            claimed: false,
+            approved_at_ms: 0, // Not approved yet
+        };
+        if (exists<BridgeRecordsV2>(@Bridge)) {
+            let v2 = borrow_global_mut<BridgeRecordsV2>(@Bridge);
+            SimpleMap::add(&mut v2.records, message_key, record);
+        } else {
+            SimpleMap::add(&mut inner.token_transfer_records, message_key, record);
+        };
 
         // emit event
         let eh = borrow_global_mut<EventHandlePod>(@Bridge);
@@ -667,13 +704,39 @@ module Bridge::Bridge {
     }
 
 
+    fun approve_existing_record(
+        record: &mut BridgeRecord,
+        message: BridgeMessage,
+        signatures: vector<vector<u8>>,
+        current_time_ms: u64,
+        eh: &mut EventHandlePod,
+        message_key: BridgeMessageKey,
+    ): bool {
+        assert!(record.message == message, EMalformedMessageError);
+        assert!(!record.claimed, EInvariantStarcoinInitializedTokenTransferShouldNotBeClaimed);
+
+        // If record already has verified signatures, it means the message has been approved
+        // Then we exit early.
+        if (Option::is_some(&record.verified_signatures)) {
+            Event::emit_event(
+                &mut eh.token_transfer_already_approved,
+                TokenTransferAlreadyApproved { message_key }
+            );
+            return false
+        };
+        // Store approval with timestamp
+        record.verified_signatures = Option::some(signatures);
+        record.approved_at_ms = current_time_ms;
+        true
+    }
+
     // Record bridge message approvals in Starcoin, called by the bridge client
     // If already approved, return early instead of aborting.
     public fun approve_token_transfer(
         bridge: &mut Bridge,
         message: BridgeMessage,
         signatures: vector<vector<u8>>,
-    ) acquires EventHandlePod {
+    ) acquires EventHandlePod, BridgeRecordsV2 {
         let eh = borrow_global_mut<EventHandlePod>(@Bridge);
         let inner = load_inner_mut(bridge);
         assert!(!inner.paused, EBridgeUnavailable);
@@ -698,44 +761,47 @@ module Bridge::Bridge {
         // retrieve pending message if source chain is Starcoin, the initial message
         // must exist on chain
         if (Message::source_chain(&message) == inner.chain_id) {
-            let record = SimpleMap::borrow_mut(&mut inner.token_transfer_records, &message_key);
-
-            assert!(record.message == message, EMalformedMessageError);
-            assert!(!record.claimed, EInvariantStarcoinInitializedTokenTransferShouldNotBeClaimed);
-
-            // If record already has verified signatures, it means the message has been approved
-            // Then we exit early.
-            if (Option::is_some(&record.verified_signatures)) {
-                Event::emit_event(
-                    &mut eh.token_transfer_already_approved,
-                    TokenTransferAlreadyApproved { message_key }
-                );
+            let newly_approved = if (SimpleMap::contains_key(&inner.token_transfer_records, &message_key)) {
+                let record = SimpleMap::borrow_mut(&mut inner.token_transfer_records, &message_key);
+                approve_existing_record(record, message, signatures, current_time_ms, eh, message_key)
+            } else if (exists<BridgeRecordsV2>(@Bridge)) {
+                let v2 = borrow_global_mut<BridgeRecordsV2>(@Bridge);
+                let record = SimpleMap::borrow_mut(&mut v2.records, &message_key);
+                approve_existing_record(record, message, signatures, current_time_ms, eh, message_key)
+            } else {
+                abort EMessageNotFoundInRecords
+            };
+            if (!newly_approved) {
                 return
             };
-            // Store approval with timestamp
-            record.verified_signatures = Option::some(signatures);
-            record.approved_at_ms = current_time_ms;
         } else {
-            // At this point, if this message is in token_transfer_records, we know
-            // it's already approved because we only add a message to token_transfer_records
-            // after verifying the signatures
-            if (SimpleMap::contains_key(&mut inner.token_transfer_records, &message_key)) {
+            // Check legacy BridgeInner records first for replay protection
+            if (SimpleMap::contains_key(&inner.token_transfer_records, &message_key)) {
                 Event::emit_event(
                     &mut eh.token_transfer_already_approved,
                     TokenTransferAlreadyApproved { message_key }
                 );
                 return
             };
-            // Store message and approval with timestamp
-            SimpleMap::add(&mut inner.token_transfer_records,
-                message_key,
-                BridgeRecord {
-                    message,
-                    verified_signatures: Option::some(signatures),
-                    claimed: false,
-                    approved_at_ms: current_time_ms,
-                },
-            );
+            let record = BridgeRecord {
+                message,
+                verified_signatures: Option::some(signatures),
+                claimed: false,
+                approved_at_ms: current_time_ms,
+            };
+            if (exists<BridgeRecordsV2>(@Bridge)) {
+                let v2 = borrow_global_mut<BridgeRecordsV2>(@Bridge);
+                if (SimpleMap::contains_key(&v2.records, &message_key)) {
+                    Event::emit_event(
+                        &mut eh.token_transfer_already_approved,
+                        TokenTransferAlreadyApproved { message_key }
+                    );
+                    return
+                };
+                SimpleMap::add(&mut v2.records, message_key, record);
+            } else {
+                SimpleMap::add(&mut inner.token_transfer_records, message_key, record);
+            };
         };
         Event::emit_event(&mut eh.token_transfer_approved, TokenTransferApproved { message_key });
     }
@@ -750,7 +816,7 @@ module Bridge::Bridge {
         clock_timestamp_ms: u64,
         source_chain: u8,
         bridge_seq_num: u64,
-    ): Token::Token<T> acquires EventHandlePod {
+    ): Token::Token<T> acquires EventHandlePod, BridgeRecordsV2 {
         let (maybe_token, owner) = Self::claim_token_internal<T>(
             bridge,
             clock_timestamp_ms,
@@ -770,7 +836,7 @@ module Bridge::Bridge {
         _clock_timestamp_ms: u64,
         source_chain: u8,
         bridge_seq_num: u64,
-    ) acquires EventHandlePod {
+    ) acquires EventHandlePod, BridgeRecordsV2 {
         let clock_timetamp_ms = Timestamp::now_milliseconds();
         let (token, owner) = Self::claim_token_internal<T>(bridge, clock_timetamp_ms, source_chain, bridge_seq_num);
         if (Option::is_some(&token)) {
@@ -827,8 +893,22 @@ module Bridge::Bridge {
     // DevInspect Functions for Read
     //
 
+    fun record_status(record: &BridgeRecord): u8 {
+        if (record.claimed) {
+            return TRANSFER_STATUS_CLAIMED
+        };
+        if (Option::is_some(&record.verified_signatures)) {
+            return TRANSFER_STATUS_APPROVED
+        };
+        TRANSFER_STATUS_PENDING
+    }
+
     #[allow(unused_function)]
-    fun get_token_transfer_action_status(bridge: &Bridge, source_chain: u8, bridge_seq_num: u64): u8 {
+    fun get_token_transfer_action_status(
+        bridge: &Bridge,
+        source_chain: u8,
+        bridge_seq_num: u64,
+    ): u8 acquires BridgeRecordsV2 {
         let inner = load_inner(bridge);
         let key = Message::create_key(
             source_chain,
@@ -836,20 +916,18 @@ module Bridge::Bridge {
             bridge_seq_num,
         );
 
-        if (!SimpleMap::contains_key(&inner.token_transfer_records, &key)) {
-            return TRANSFER_STATUS_NOT_FOUND
+        if (SimpleMap::contains_key(&inner.token_transfer_records, &key)) {
+            return record_status(SimpleMap::borrow(&inner.token_transfer_records, &key))
         };
 
-        let record = SimpleMap::borrow(&inner.token_transfer_records, &key);
-        if (record.claimed) {
-            return TRANSFER_STATUS_CLAIMED
+        if (exists<BridgeRecordsV2>(@Bridge)) {
+            let v2 = borrow_global<BridgeRecordsV2>(@Bridge);
+            if (SimpleMap::contains_key(&v2.records, &key)) {
+                return record_status(SimpleMap::borrow(&v2.records, &key))
+            };
         };
 
-        if (Option::is_some(&record.verified_signatures)) {
-            return TRANSFER_STATUS_APPROVED
-        };
-
-        TRANSFER_STATUS_PENDING
+        TRANSFER_STATUS_NOT_FOUND
     }
 
     #[allow(unused_function)]
@@ -857,7 +935,7 @@ module Bridge::Bridge {
         bridge: &Bridge,
         source_chain: u8,
         bridge_seq_num: u64,
-    ): Option<vector<vector<u8>>> {
+    ): Option<vector<vector<u8>>> acquires BridgeRecordsV2 {
         let inner = load_inner(bridge);
         let key = Message::create_key(
             source_chain,
@@ -865,12 +943,20 @@ module Bridge::Bridge {
             bridge_seq_num,
         );
 
-        if (!SimpleMap::contains_key(&inner.token_transfer_records, &key)) {
-            return Option::none()
+        if (SimpleMap::contains_key(&inner.token_transfer_records, &key)) {
+            let record = SimpleMap::borrow(&inner.token_transfer_records, &key);
+            return record.verified_signatures
         };
 
-        let record = SimpleMap::borrow(&inner.token_transfer_records, &key);
-        record.verified_signatures
+        if (exists<BridgeRecordsV2>(@Bridge)) {
+            let v2 = borrow_global<BridgeRecordsV2>(@Bridge);
+            if (SimpleMap::contains_key(&v2.records, &key)) {
+                let record = SimpleMap::borrow(&v2.records, &key);
+                return record.verified_signatures
+            };
+        };
+
+        Option::none()
     }
 
     // //////////////////////////////////////////////////////
@@ -893,7 +979,7 @@ module Bridge::Bridge {
     public fun query_token_transfer_status(
         source_chain: u8,
         bridge_seq_num: u64,
-    ): u8 acquires Bridge {
+    ): u8 acquires Bridge, BridgeRecordsV2 {
         let bridge = borrow_global<Bridge>(@Bridge);
         get_token_transfer_action_status(bridge, source_chain, bridge_seq_num)
     }
@@ -902,29 +988,22 @@ module Bridge::Bridge {
     public fun query_token_transfer_signatures(
         source_chain: u8,
         bridge_seq_num: u64,
-    ): Option<vector<vector<u8>>> acquires Bridge {
+    ): Option<vector<vector<u8>>> acquires Bridge, BridgeRecordsV2 {
         let bridge = borrow_global<Bridge>(@Bridge);
         get_token_transfer_action_signatures(bridge, source_chain, bridge_seq_num)
     }
 
-    // Claim token from approved bridge message
-    // Returns Some(Coin) if coin can be claimed. If already claimed, return None
-    fun claim_token_internal<T: store>(
-        bridge: &mut Bridge,
+    fun claim_record_internal<T: store>(
+        limiter: &mut TransferLimiter,
+        treasury: &BridgeTreasury,
+        chain_id: u8,
+        claim_delay_ms: u64,
+        record: &mut BridgeRecord,
+        eh: &mut EventHandlePod,
+        key: BridgeMessageKey,
         clock_timestamp_ms: u64,
         source_chain: u8,
-        bridge_seq_num: u64,
-    ): (Option<Token<T>>, address) acquires EventHandlePod {
-        let eh = borrow_global_mut<EventHandlePod>(@Bridge);
-
-        let inner = load_inner_mut(bridge);
-        assert!(!inner.paused, EBridgeUnavailable);
-
-        let key = Message::create_key(source_chain, MessageTypes::token(), bridge_seq_num);
-        assert!(SimpleMap::contains_key(&inner.token_transfer_records, &key), EMessageNotFoundInRecords);
-
-        // retrieve approved bridge message
-        let record = SimpleMap::borrow_mut(&mut inner.token_transfer_records, &key);
+    ): (Option<Token<T>>, address) {
         // ensure this is a token bridge message
         assert!(Message::message_type(&record.message) == MessageTypes::token(), EUnexpectedMessageType);
         // Ensure it's signed
@@ -932,7 +1011,7 @@ module Bridge::Bridge {
 
         // Check claim delay has passed
         assert!(
-            clock_timestamp_ms >= record.approved_at_ms + inner.claim_delay_ms,
+            clock_timestamp_ms >= record.approved_at_ms + claim_delay_ms,
             EClaimDelayNotPassed
         );
 
@@ -952,14 +1031,14 @@ module Bridge::Bridge {
 
         let target_chain = Message::token_target_chain(&token_payload);
         // ensure target chain matches bridge.chain_id
-        assert!(target_chain == inner.chain_id, EUnexpectedChainID);
+        assert!(target_chain == chain_id, EUnexpectedChainID);
 
         // Defense-in-depth: validate the route is registered even after signature verification.
         // `get_route` aborts if route is invalid, preventing token minting on unknown routes.
         let route = ChainIDs::get_route(source_chain, target_chain);
         // check token type
         assert!(
-            Treasury::token_id<T>(&inner.treasury) == Message::token_type(&token_payload),
+            Treasury::token_id<T>(treasury) == Message::token_type(&token_payload),
             EUnexpectedTokenType,
         );
 
@@ -968,8 +1047,8 @@ module Bridge::Bridge {
         // Make sure transfer is within limit.
         // check_and_record_sending_transfer returns true if within limit, false if exceeded
         let within_limit = Limiter::check_and_record_sending_transfer<T>(
-            &mut inner.limiter,
-            &inner.treasury,
+            limiter,
+            treasury,
             clock_timestamp_ms,
             route,
             amount,
@@ -988,6 +1067,53 @@ module Bridge::Bridge {
         Event::emit_event(&mut eh.token_transfer_claimed, TokenTransferClaimed { message_key: key });
 
         (Option::some(token), owner)
+    }
+
+    // Claim token from approved bridge message
+    // Returns Some(Coin) if coin can be claimed. If already claimed, return None
+    fun claim_token_internal<T: store>(
+        bridge: &mut Bridge,
+        clock_timestamp_ms: u64,
+        source_chain: u8,
+        bridge_seq_num: u64,
+    ): (Option<Token<T>>, address) acquires EventHandlePod, BridgeRecordsV2 {
+        let eh = borrow_global_mut<EventHandlePod>(@Bridge);
+
+        let inner = load_inner_mut(bridge);
+        assert!(!inner.paused, EBridgeUnavailable);
+
+        let key = Message::create_key(source_chain, MessageTypes::token(), bridge_seq_num);
+        if (SimpleMap::contains_key(&inner.token_transfer_records, &key)) {
+            let record = SimpleMap::borrow_mut(&mut inner.token_transfer_records, &key);
+            claim_record_internal<T>(
+                &mut inner.limiter,
+                &inner.treasury,
+                inner.chain_id,
+                inner.claim_delay_ms,
+                record,
+                eh,
+                key,
+                clock_timestamp_ms,
+                source_chain,
+            )
+        } else if (exists<BridgeRecordsV2>(@Bridge)) {
+            let v2 = borrow_global_mut<BridgeRecordsV2>(@Bridge);
+            assert!(SimpleMap::contains_key(&v2.records, &key), EMessageNotFoundInRecords);
+            let record = SimpleMap::borrow_mut(&mut v2.records, &key);
+            claim_record_internal<T>(
+                &mut inner.limiter,
+                &inner.treasury,
+                inner.chain_id,
+                inner.claim_delay_ms,
+                record,
+                eh,
+                key,
+                clock_timestamp_ms,
+                source_chain,
+            )
+        } else {
+            abort EMessageNotFoundInRecords
+        }
     }
 
 
@@ -1098,7 +1224,7 @@ module Bridge::Bridge {
         bridge: &Bridge,
         source_chain: u8,
         bridge_seq_num: u64,
-    ): Option<ParsedTokenTransferMessage> {
+    ): Option<ParsedTokenTransferMessage> acquires BridgeRecordsV2 {
         let inner = Self::load_inner(bridge);
         let key = Message::create_key(
             source_chain,
@@ -1106,13 +1232,20 @@ module Bridge::Bridge {
             bridge_seq_num,
         );
 
-        if (!SimpleMap::contains_key(&inner.token_transfer_records, &key)) {
-            return Option::none()
+        if (SimpleMap::contains_key(&inner.token_transfer_records, &key)) {
+            let record = SimpleMap::borrow(&inner.token_transfer_records, &key);
+            return Option::some(Message::to_parsed_token_transfer_message(&record.message))
         };
 
-        let record = SimpleMap::borrow(&inner.token_transfer_records, &key);
-        let message = &record.message;
-        Option::some(Message::to_parsed_token_transfer_message(message))
+        if (exists<BridgeRecordsV2>(@Bridge)) {
+            let v2 = borrow_global<BridgeRecordsV2>(@Bridge);
+            if (SimpleMap::contains_key(&v2.records, &key)) {
+                let record = SimpleMap::borrow(&v2.records, &key);
+                return Option::some(Message::to_parsed_token_transfer_message(&record.message))
+            };
+        };
+
+        Option::none()
     }
 
     //////////////////////////////////////////////////////
@@ -1217,7 +1350,7 @@ module Bridge::Bridge {
         bridge: &mut Bridge,
         source_chain: u8,
         bridge_seq_num: u64,
-    ): u8 {
+    ): u8 acquires BridgeRecordsV2 {
         Self::get_token_transfer_action_status(bridge, source_chain, bridge_seq_num)
     }
 
@@ -1226,7 +1359,7 @@ module Bridge::Bridge {
         bridge: &mut Bridge,
         source_chain: u8,
         bridge_seq_num: u64,
-    ): Option<vector<vector<u8>>> {
+    ): Option<vector<vector<u8>>> acquires BridgeRecordsV2 {
         Self::get_token_transfer_action_signatures(bridge, source_chain, bridge_seq_num)
     }
 
@@ -1235,7 +1368,7 @@ module Bridge::Bridge {
         bridge: &Bridge,
         source_chain: u8,
         bridge_seq_num: u64,
-    ): Option<ParsedTokenTransferMessage> {
+    ): Option<ParsedTokenTransferMessage> acquires BridgeRecordsV2 {
         Self::get_parsed_token_transfer_message(bridge, source_chain, bridge_seq_num)
     }
 
@@ -1417,13 +1550,15 @@ module Bridge::Bridge {
 
     #[test_only]
     /// Initialize all global resources required for testing.
-    /// This includes Bridge::EventHandlePod, Treasury::EventHandler, and Limiter::EventHandlePod.
+    /// This includes Bridge::EventHandlePod, Bridge::BridgeRecordsV2, Treasury::EventHandler, and Limiter::EventHandlePod.
     public fun initialize_for_testing(bridge_admin: &signer) {
         let bridge_addr = Signer::address_of(bridge_admin);
         // Initialize Bridge event handles
         if (!exists<EventHandlePod>(bridge_addr)) {
             initial_event(bridge_admin);
         };
+        // Initialize sibling transfer records storage
+        init_records_v2_internal(bridge_admin);
         // Initialize Committee event handles
         Committee::initialize_for_testing(bridge_admin);
         // Initialize Treasury event handles
@@ -1505,7 +1640,7 @@ module Bridge::Bridge {
     public fun approve_token_transfer_for_testing(
         bridge: &mut Bridge,
         message: BridgeMessage,
-    ) acquires EventHandlePod {
+    ) acquires EventHandlePod, BridgeRecordsV2 {
         let eh = borrow_global_mut<EventHandlePod>(@Bridge);
         let inner = load_inner_mut(bridge);
         assert!(!inner.paused, EBridgeUnavailable);
@@ -1531,37 +1666,46 @@ module Bridge::Bridge {
         
         // retrieve pending message if source chain is Starcoin
         if (Message::source_chain(&message) == inner.chain_id) {
-            let record = SimpleMap::borrow_mut(&mut inner.token_transfer_records, &message_key);
-
-            assert!(record.message == message, EMalformedMessageError);
-            assert!(!record.claimed, EInvariantStarcoinInitializedTokenTransferShouldNotBeClaimed);
-
-            if (Option::is_some(&record.verified_signatures)) {
-                Event::emit_event(
-                    &mut eh.token_transfer_already_approved,
-                    TokenTransferAlreadyApproved { message_key }
-                );
+            let newly_approved = if (SimpleMap::contains_key(&inner.token_transfer_records, &message_key)) {
+                let record = SimpleMap::borrow_mut(&mut inner.token_transfer_records, &message_key);
+                approve_existing_record(record, message, dummy_signatures, current_time_ms, eh, message_key)
+            } else if (exists<BridgeRecordsV2>(@Bridge)) {
+                let v2 = borrow_global_mut<BridgeRecordsV2>(@Bridge);
+                let record = SimpleMap::borrow_mut(&mut v2.records, &message_key);
+                approve_existing_record(record, message, dummy_signatures, current_time_ms, eh, message_key)
+            } else {
+                abort EMessageNotFoundInRecords
+            };
+            if (!newly_approved) {
                 return
             };
-            record.verified_signatures = Option::some(dummy_signatures);
-            record.approved_at_ms = current_time_ms;
         } else {
-            if (SimpleMap::contains_key(&mut inner.token_transfer_records, &message_key)) {
+            if (SimpleMap::contains_key(&inner.token_transfer_records, &message_key)) {
                 Event::emit_event(
                     &mut eh.token_transfer_already_approved,
                     TokenTransferAlreadyApproved { message_key }
                 );
                 return
             };
-            SimpleMap::add(&mut inner.token_transfer_records,
-                message_key,
-                BridgeRecord {
-                    message,
-                    verified_signatures: Option::some(dummy_signatures),
-                    claimed: false,
-                    approved_at_ms: current_time_ms,
-                },
-            );
+            let record = BridgeRecord {
+                message,
+                verified_signatures: Option::some(dummy_signatures),
+                claimed: false,
+                approved_at_ms: current_time_ms,
+            };
+            if (exists<BridgeRecordsV2>(@Bridge)) {
+                let v2 = borrow_global_mut<BridgeRecordsV2>(@Bridge);
+                if (SimpleMap::contains_key(&v2.records, &message_key)) {
+                    Event::emit_event(
+                        &mut eh.token_transfer_already_approved,
+                        TokenTransferAlreadyApproved { message_key }
+                    );
+                    return
+                };
+                SimpleMap::add(&mut v2.records, message_key, record);
+            } else {
+                SimpleMap::add(&mut inner.token_transfer_records, message_key, record);
+            };
         };
         Event::emit_event(&mut eh.token_transfer_approved, TokenTransferApproved { message_key });
     }
