@@ -18,7 +18,6 @@ use serde::{Deserialize, Serialize};
 use serde_with::serde_as;
 use starcoin_bridge_config::Config;
 use starcoin_bridge_keys::keypair_file::read_key;
-use tracing::info;
 use starcoin_bridge_types::bridge::BridgeChainId;
 use starcoin_bridge_types::crypto::{NetworkKeyPair, StarcoinKeyPair};
 use std::collections::BTreeMap;
@@ -26,6 +25,7 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::Arc;
+use tracing::info;
 
 #[serde_as]
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -238,7 +238,8 @@ impl BridgeNodeConfig {
                 metrics,
                 Some(chain_id.as_u64()),
             )
-            .await?,
+            .await?
+            .with_bridge_proxy_address(bridge_proxy_address),
         );
         let contract_addresses = vec![
             bridge_proxy_address,

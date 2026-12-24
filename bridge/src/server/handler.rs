@@ -16,11 +16,18 @@ use ethers::types::TxHash;
 use lru::LruCache;
 use starcoin_bridge_types::base_types::TransactionDigest;
 use starcoin_bridge_types::bridge::TOKEN_ID_USDT;
+use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::str::FromStr;
 use std::sync::Arc;
-use tokio::sync::{oneshot, Mutex};
+use std::time::{Duration, Instant};
+use tokio::sync::{oneshot, Mutex, Semaphore};
 use tracing::{error, info, warn};
+
+const MAX_CONCURRENT_SIGN_REQUESTS: usize = 16;
+const MAX_PENDING_SIGN_TASKS: usize = 1000;
+const NEGATIVE_CACHE_CAPACITY: usize = 2048;
+const DEFAULT_NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(30);
 
 #[async_trait]
 pub trait BridgeRequestHandlerTrait {
@@ -153,17 +160,62 @@ where
     }
 }
 
-struct SignerWithCache<K> {
+trait NegativeCacheKey {
+    type TxKey: std::hash::Hash + Eq + Clone + Send + Sync + 'static;
+    fn tx_key(&self) -> Self::TxKey;
+}
+
+impl NegativeCacheKey for (TxHash, u16) {
+    type TxKey = TxHash;
+    fn tx_key(&self) -> Self::TxKey {
+        self.0
+    }
+}
+
+impl NegativeCacheKey for (TransactionDigest, u16) {
+    type TxKey = TransactionDigest;
+    fn tx_key(&self) -> Self::TxKey {
+        self.0
+    }
+}
+
+struct SignerWithCache<K: NegativeCacheKey> {
     signer: Arc<BridgeAuthorityKeyPair>,
     verifier: Arc<dyn ActionVerifier<K>>,
-    mutex: Arc<Mutex<()>>,
-    cache: LruCache<K, Arc<Mutex<Option<BridgeResult<SignedBridgeAction>>>>>,
+    /// Resolved results only (Ok or deterministic non-transient Err).
+    /// Transient misses (e.g. TxNotFound) never insert into this cache,
+    /// so uncached spam cannot evict valid signed actions.
+    cache: Arc<Mutex<LruCache<K, BridgeResult<SignedBridgeAction>>>>,
+    /// Per-key lock map for coalescing concurrent cache misses.
+    in_flight: Arc<Mutex<HashMap<K, Arc<Mutex<()>>>>>,
+    /// Short-TTL negative cache keyed by transaction identifier (ignoring event_idx)
+    /// for TxNotFound and OriginTxFailed.
+    negative_cache: Arc<Mutex<LruCache<K::TxKey, (BridgeError, Instant)>>>,
+    negative_cache_ttl: Duration,
+    concurrency_limit: Arc<Semaphore>,
+    pending_limit: Arc<Semaphore>,
     metrics: Arc<BridgeMetrics>,
+}
+
+impl<K: NegativeCacheKey> Clone for SignerWithCache<K> {
+    fn clone(&self) -> Self {
+        Self {
+            signer: self.signer.clone(),
+            verifier: self.verifier.clone(),
+            cache: self.cache.clone(),
+            in_flight: self.in_flight.clone(),
+            negative_cache: self.negative_cache.clone(),
+            negative_cache_ttl: self.negative_cache_ttl,
+            concurrency_limit: self.concurrency_limit.clone(),
+            pending_limit: self.pending_limit.clone(),
+            metrics: self.metrics.clone(),
+        }
+    }
 }
 
 impl<K> SignerWithCache<K>
 where
-    K: std::hash::Hash + Eq + Clone + Send + Sync + 'static,
+    K: NegativeCacheKey + std::hash::Hash + Eq + Clone + Send + Sync + 'static,
 {
     fn new(
         signer: Arc<BridgeAuthorityKeyPair>,
@@ -173,14 +225,55 @@ where
         Self {
             signer,
             verifier: Arc::new(verifier),
-            mutex: Arc::new(Mutex::new(())),
-            cache: LruCache::new(NonZeroUsize::new(1000).unwrap()),
+            cache: Arc::new(Mutex::new(LruCache::new(NonZeroUsize::new(1000).unwrap()))),
+            in_flight: Arc::new(Mutex::new(HashMap::new())),
+            negative_cache: Arc::new(Mutex::new(LruCache::new(
+                NonZeroUsize::new(NEGATIVE_CACHE_CAPACITY).unwrap(),
+            ))),
+            negative_cache_ttl: DEFAULT_NEGATIVE_CACHE_TTL,
+            concurrency_limit: Arc::new(Semaphore::new(MAX_CONCURRENT_SIGN_REQUESTS)),
+            pending_limit: Arc::new(Semaphore::new(MAX_PENDING_SIGN_TASKS)),
             metrics,
         }
     }
 
+    #[cfg(test)]
+    fn with_negative_cache_ttl(mut self, ttl: Duration) -> Self {
+        self.negative_cache_ttl = ttl;
+        self
+    }
+
+    async fn try_fast_path(&self, key: &K) -> Option<BridgeResult<SignedBridgeAction>> {
+        let verifier_name = self.verifier.name();
+        if let Some(result) = self.cache.lock().await.get(key).cloned() {
+            self.metrics
+                .signer_with_cache_hit
+                .with_label_values(&[verifier_name])
+                .inc();
+            info!(
+                "[Signer] Cache hit for verifier={}, result={}",
+                verifier_name,
+                if result.is_ok() { "Ok" } else { "Err" }
+            );
+            return Some(result);
+        }
+        let tx_key = key.tx_key();
+        let mut neg = self.negative_cache.lock().await;
+        if let Some((err, cached_at)) = neg.get(&tx_key).cloned() {
+            if cached_at.elapsed() < self.negative_cache_ttl {
+                self.metrics
+                    .signer_with_cache_hit
+                    .with_label_values(&[verifier_name])
+                    .inc();
+                return Some(Err(err));
+            }
+            neg.pop(&tx_key);
+        }
+        None
+    }
+
     fn spawn(
-        mut self,
+        self,
         mut rx: starcoin_metrics::metered_channel::Receiver<(
             K,
             oneshot::Sender<BridgeResult<SignedBridgeAction>>,
@@ -192,43 +285,109 @@ where
                     .recv()
                     .await
                     .unwrap_or_else(|| panic!("Server signer's channel is closed"));
-                let result = self.sign(key).await;
-                // The receiver may be dropped before the sender (client connection was dropped for example),
-                // we ignore the error in that case.
-                let _ = tx.send(result);
+                if tx.is_closed() {
+                    continue;
+                }
+                // Serve positive and negative cache hits immediately without acquiring
+                // a verification permit or blocking behind slow uncached requests.
+                if let Some(result) = self.try_fast_path(&key).await {
+                    let _ = tx.send(result);
+                    continue;
+                }
+                let pending_permit = match self.pending_limit.clone().try_acquire_owned() {
+                    Ok(permit) => permit,
+                    Err(_) => {
+                        let _ = tx.send(Err(BridgeError::TransientProviderError(
+                            "Signer overloaded".into(),
+                        )));
+                        continue;
+                    }
+                };
+                let this = self.clone();
+                tokio::spawn(async move {
+                    let _pending_permit = pending_permit;
+                    if tx.is_closed() {
+                        return;
+                    }
+                    if let Some(result) = this.sign_with_cancel(key, || tx.is_closed()).await {
+                        // The receiver may be dropped before the sender (client connection was dropped for example),
+                        // we ignore the error in that case.
+                        let _ = tx.send(result);
+                    }
+                });
             }
         })
     }
 
-    async fn get_cache_entry(
-        &mut self,
-        key: K,
-    ) -> Arc<Mutex<Option<BridgeResult<SignedBridgeAction>>>> {
-        // This mutex exists to make sure everyone gets the same entry, namely no double insert
-        let _ = self.mutex.lock().await;
-        self.cache
-            .get_or_insert(key, || Arc::new(Mutex::new(None)))
-            .clone()
+    #[cfg(test)]
+    async fn sign(&self, key: K) -> BridgeResult<SignedBridgeAction> {
+        self.sign_with_cancel(key, || false)
+            .await
+            .expect("non-cancellable sign must return a result")
     }
 
-    async fn sign(&mut self, key: K) -> BridgeResult<SignedBridgeAction> {
+    async fn sign_with_cancel<F>(
+        &self,
+        key: K,
+        is_cancelled: F,
+    ) -> Option<BridgeResult<SignedBridgeAction>>
+    where
+        F: Fn() -> bool,
+    {
+        if is_cancelled() {
+            return None;
+        }
+        if let Some(result) = self.try_fast_path(&key).await {
+            return Some(result);
+        }
+
+        let flight_lock = {
+            let mut map = self.in_flight.lock().await;
+            map.entry(key.clone())
+                .or_insert_with(|| Arc::new(Mutex::new(())))
+                .clone()
+        };
+        let _flight_guard = flight_lock.lock().await;
+
+        // Re-check cancellation and caches after acquiring per-key lock in case
+        // the caller disconnected or an in-flight request just populated them.
+        let result = if is_cancelled() {
+            None
+        } else if let Some(cached) = self.try_fast_path(&key).await {
+            Some(cached)
+        } else {
+            let _permit = self
+                .concurrency_limit
+                .clone()
+                .acquire_owned()
+                .await
+                .expect("signing semaphore should not close");
+            if is_cancelled() {
+                None
+            } else {
+                Some(self.verify_and_cache(key.clone()).await)
+            }
+        };
+
+        // Remove in-flight entry if no other waiter holds a reference to it
+        // (strong_count == 2: one in map + one local `flight_lock`).
+        {
+            let mut map = self.in_flight.lock().await;
+            if let Some(existing) = map.get(&key) {
+                if Arc::ptr_eq(existing, &flight_lock) && Arc::strong_count(&flight_lock) == 2 {
+                    map.remove(&key);
+                }
+            }
+        }
+
+        result
+    }
+
+    async fn verify_and_cache(&self, key: K) -> BridgeResult<SignedBridgeAction> {
         let signer = self.signer.clone();
         let verifier = self.verifier.clone();
         let verifier_name = verifier.name();
-        let entry = self.get_cache_entry(key.clone()).await;
-        let mut guard = entry.lock().await;
-        if let Some(result) = &*guard {
-            self.metrics
-                .signer_with_cache_hit
-                .with_label_values(&[verifier_name])
-                .inc();
-            info!(
-                "[Signer] Cache hit for verifier={}, result={}",
-                verifier_name,
-                if result.is_ok() { "Ok" } else { "Err" }
-            );
-            return result.clone();
-        }
+        let tx_key = key.tx_key();
         self.metrics
             .signer_with_cache_miss
             .with_label_values(&[verifier_name])
@@ -248,8 +407,8 @@ where
                     bridge_action.seq_number(),
                     std::any::type_name_of_val(&bridge_action)
                 );
-                // Cache result if Ok
-                *guard = Some(Ok(result.clone()));
+                self.cache.lock().await.put(key, Ok(result.clone()));
+                self.negative_cache.lock().await.pop(&tx_key);
                 Ok(result)
             }
             Err(e) => {
@@ -266,8 +425,15 @@ where
                         "[Signer] ❌ Non-transient error (will be cached): verifier={}, error={:?}",
                         verifier_name, e
                     );
-                    *guard = Some(Err(e.clone()));
+                    self.cache.lock().await.put(key, Err(e.clone()));
+                    self.negative_cache.lock().await.pop(&tx_key);
                 } else {
+                    if matches!(e, BridgeError::TxNotFound | BridgeError::OriginTxFailed) {
+                        self.negative_cache
+                            .lock()
+                            .await
+                            .put(tx_key, (e.clone(), Instant::now()));
+                    }
                     warn!(
                         "[Signer] ⏳ Transient error (not cached, will retry): verifier={}, error={:?}",
                         verifier_name, e
@@ -279,12 +445,8 @@ where
     }
 
     #[cfg(test)]
-    async fn get_testing_only(
-        &mut self,
-        key: K,
-    ) -> Option<&Arc<Mutex<Option<BridgeResult<SignedBridgeAction>>>>> {
-        let _ = self.mutex.lock().await;
-        self.cache.get(&key)
+    async fn get_testing_only(&self, key: K) -> Option<BridgeResult<SignedBridgeAction>> {
+        self.cache.lock().await.get(&key).cloned()
     }
 }
 
@@ -468,42 +630,18 @@ mod tests {
             )),
         };
         let metrics = Arc::new(BridgeMetrics::new_for_testing());
-        let mut starcoin_bridge_signer_with_cache =
+        let starcoin_bridge_signer_with_cache =
             SignerWithCache::new(signer.clone(), starcoin_bridge_verifier, metrics);
 
-        // Test `get_cache_entry` creates a new entry if not exist
+        // Cache starts empty for unseen key
         let starcoin_bridge_tx_digest = TransactionDigest::random();
         let starcoin_bridge_event_idx = 42;
         assert!(starcoin_bridge_signer_with_cache
             .get_testing_only((starcoin_bridge_tx_digest, starcoin_bridge_event_idx))
             .await
             .is_none());
-        let entry = starcoin_bridge_signer_with_cache
-            .get_cache_entry((starcoin_bridge_tx_digest, starcoin_bridge_event_idx))
-            .await;
-        let entry_ = starcoin_bridge_signer_with_cache
-            .get_testing_only((starcoin_bridge_tx_digest, starcoin_bridge_event_idx))
-            .await;
-        assert!(entry_.unwrap().lock().await.is_none());
 
-        let action = get_test_starcoin_bridge_to_eth_bridge_action(
-            Some(starcoin_bridge_tx_digest),
-            Some(starcoin_bridge_event_idx),
-            None,
-            None,
-            None,
-            None,
-            None,
-        );
-        let sig = BridgeAuthoritySignInfo::new(&action, &signer);
-        let signed_action = SignedBridgeAction::new_from_data_and_sig(action.clone(), sig);
-        entry.lock().await.replace(Ok(signed_action));
-        let entry_ = starcoin_bridge_signer_with_cache
-            .get_testing_only((starcoin_bridge_tx_digest, starcoin_bridge_event_idx))
-            .await;
-        assert!(entry_.unwrap().lock().await.is_some());
-
-        // Test `sign` caches Err result
+        // Test `sign` does NOT cache transient errors in positive cache
         let starcoin_bridge_tx_digest = TransactionDigest::random();
         let starcoin_bridge_event_idx = 0;
 
@@ -516,7 +654,7 @@ mod tests {
         let entry_ = starcoin_bridge_signer_with_cache
             .get_testing_only((starcoin_bridge_tx_digest, starcoin_bridge_event_idx))
             .await;
-        assert!(entry_.unwrap().lock().await.is_none());
+        assert!(entry_.is_none());
 
         // Mock a cacheable error such as no bridge events in tx position (empty event list)
         starcoin_bridge_client_mock.add_events_by_tx_digest(starcoin_bridge_tx_digest, vec![]);
@@ -530,7 +668,7 @@ mod tests {
             .get_testing_only((starcoin_bridge_tx_digest, starcoin_bridge_event_idx))
             .await;
         assert_eq!(
-            entry_.unwrap().lock().await.clone().unwrap().unwrap_err(),
+            entry_.unwrap().unwrap_err(),
             BridgeError::NoBridgeEventsInTxPosition,
         );
 
@@ -620,36 +758,16 @@ mod tests {
             eth_client: Arc::new(eth_client),
         };
         let metrics = Arc::new(BridgeMetrics::new_for_testing());
-        let mut eth_signer_with_cache =
+        let eth_signer_with_cache =
             SignerWithCache::new(signer.clone(), eth_verifier, metrics.clone());
 
-        // Test `get_cache_entry` creates a new entry if not exist
+        // Cache starts empty for unseen key
         let eth_tx_hash = TxHash::random();
         let eth_event_idx = 42;
         assert!(eth_signer_with_cache
             .get_testing_only((eth_tx_hash, eth_event_idx))
             .await
             .is_none());
-        let entry = eth_signer_with_cache
-            .get_cache_entry((eth_tx_hash, eth_event_idx))
-            .await;
-        let entry_ = eth_signer_with_cache
-            .get_testing_only((eth_tx_hash, eth_event_idx))
-            .await;
-        // first unwrap should not pacic because the entry should have been inserted by `get_cache_entry`
-        assert!(entry_.unwrap().lock().await.is_none());
-
-        let (_, action) = get_test_log_and_action(contract_address, eth_tx_hash, eth_event_idx);
-        let sig = BridgeAuthoritySignInfo::new(&action, &signer);
-        let signed_action = SignedBridgeAction::new_from_data_and_sig(action.clone(), sig);
-        entry.lock().await.replace(Ok(signed_action.clone()));
-        let entry_ = eth_signer_with_cache
-            .get_testing_only((eth_tx_hash, eth_event_idx))
-            .await;
-        assert_eq!(
-            entry_.unwrap().lock().await.clone().unwrap().unwrap(),
-            signed_action
-        );
 
         // Test `sign` caches Ok result
         let eth_tx_hash = TxHash::random();
@@ -660,6 +778,8 @@ mod tests {
                 "eth_getTransactionReceipt",
                 [log.transaction_hash.unwrap()],
                 TransactionReceipt {
+                    transaction_hash: eth_tx_hash,
+                    status: Some(ethers::types::U64::from(1)),
                     block_number: log.block_number,
                     logs: vec![log.clone()],
                     ..Default::default()
@@ -675,7 +795,7 @@ mod tests {
         let entry_ = eth_signer_with_cache
             .get_testing_only((eth_tx_hash, eth_event_idx))
             .await;
-        entry_.unwrap().lock().await.clone().unwrap().unwrap();
+        entry_.unwrap().unwrap();
     }
 
     // TODO: add tests for BridgeRequestHandler (need to hook up local eth node)
@@ -754,6 +874,8 @@ mod tests {
                 "eth_getTransactionReceipt",
                 [eth_tx_hash],
                 TransactionReceipt {
+                    transaction_hash: eth_tx_hash,
+                    status: Some(ethers::types::U64::from(1)),
                     block_number: log.block_number,
                     logs: vec![log.clone()],
                     ..Default::default()
@@ -778,7 +900,7 @@ mod tests {
             .get_testing_only((eth_tx_hash, eth_event_idx))
             .await;
         assert!(matches!(
-            entry.unwrap().lock().await.clone().unwrap(),
+            entry.unwrap(),
             Err(BridgeError::UnsupportedTokenId(TOKEN_ID_USDC))
         ));
     }
@@ -809,6 +931,8 @@ mod tests {
                 "eth_getTransactionReceipt",
                 [log.transaction_hash.unwrap()],
                 TransactionReceipt {
+                    transaction_hash: eth_tx_hash,
+                    status: Some(ethers::types::U64::from(1)),
                     block_number: log.block_number,
                     logs: vec![log.clone()],
                     ..Default::default()
@@ -872,5 +996,150 @@ mod tests {
             TOKEN_ID_USDC,
             result
         );
+    }
+
+    #[tokio::test]
+    async fn test_tx_not_found_negative_cache() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingNotFoundVerifier {
+            calls: Arc<AtomicUsize>,
+        }
+
+        #[async_trait::async_trait]
+        impl ActionVerifier<(TxHash, u16)> for CountingNotFoundVerifier {
+            fn name(&self) -> &'static str {
+                "CountingNotFoundVerifier"
+            }
+
+            async fn verify(&self, _key: (TxHash, u16)) -> BridgeResult<BridgeAction> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Err(BridgeError::TxNotFound)
+            }
+        }
+
+        let (_, kp): (_, BridgeAuthorityKeyPair) = get_key_pair();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let verifier = CountingNotFoundVerifier {
+            calls: calls.clone(),
+        };
+        let metrics = Arc::new(BridgeMetrics::new_for_testing());
+        let signer = SignerWithCache::new(Arc::new(kp), verifier, metrics)
+            .with_negative_cache_ttl(Duration::from_millis(80));
+
+        let tx_hash = TxHash::random();
+        let key0 = (tx_hash, 0);
+        let key1 = (tx_hash, 1);
+        assert!(matches!(
+            signer.sign(key0).await,
+            Err(BridgeError::TxNotFound)
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // TxNotFound must NOT pollute positive cache.
+        assert!(signer.get_testing_only(key0).await.is_none());
+
+        // Second call within TTL hits negative cache even for a DIFFERENT event_idx
+        // on the same TxHash (prevents event_idx iteration bypass).
+        assert!(matches!(
+            signer.sign(key1).await,
+            Err(BridgeError::TxNotFound)
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // After TTL expires, verifier is called again.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(matches!(
+            signer.sign(key0).await,
+            Err(BridgeError::TxNotFound)
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn test_signer_concurrent_dispatch_not_head_of_line_blocked() {
+        struct SlowAndFastVerifier {
+            slow_txs: HashSet<TxHash>,
+            gate: Arc<tokio::sync::Notify>,
+            cached_action: BridgeAction,
+            cached_key: (TxHash, u16),
+        }
+
+        #[async_trait::async_trait]
+        impl ActionVerifier<(TxHash, u16)> for SlowAndFastVerifier {
+            fn name(&self) -> &'static str {
+                "SlowAndFastVerifier"
+            }
+
+            async fn verify(&self, key: (TxHash, u16)) -> BridgeResult<BridgeAction> {
+                if key == self.cached_key {
+                    return Ok(self.cached_action.clone());
+                }
+                if self.slow_txs.contains(&key.0) {
+                    self.gate.notified().await;
+                }
+                Err(BridgeError::TxNotFound)
+            }
+        }
+
+        let registry = prometheus::Registry::new();
+        starcoin_metrics::init_metrics(&registry);
+        let (_, kp): (_, BridgeAuthorityKeyPair) = get_key_pair();
+        let cached_key = (TxHash::random(), 0);
+        let (_, cached_action) =
+            get_test_log_and_action(EthAddress::random(), cached_key.0, cached_key.1);
+        let slow_keys: Vec<(TxHash, u16)> = (0..MAX_CONCURRENT_SIGN_REQUESTS)
+            .map(|_| (TxHash::random(), 0))
+            .collect();
+        let slow_txs: HashSet<TxHash> = slow_keys.iter().map(|(h, _)| *h).collect();
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let verifier = SlowAndFastVerifier {
+            slow_txs,
+            gate: gate.clone(),
+            cached_action,
+            cached_key,
+        };
+        let metrics = Arc::new(BridgeMetrics::new_for_testing());
+        let (tx, rx) = starcoin_metrics::metered_channel::channel(
+            64,
+            &starcoin_metrics::get_metrics()
+                .unwrap()
+                .channel_inflight
+                .with_label_values(&["test_concurrent_sign"]),
+        );
+        let handle = SignerWithCache::new(Arc::new(kp), verifier, metrics).spawn(rx);
+
+        // Warm positive cache with one valid action.
+        let (warm_tx, warm_rx) = oneshot::channel();
+        tx.send((cached_key, warm_tx)).await.unwrap();
+        assert!(warm_rx.await.unwrap().is_ok());
+
+        // Saturate ALL MAX_CONCURRENT_SIGN_REQUESTS permits with slow uncached keys.
+        let mut slow_rxs = Vec::new();
+        for key in slow_keys {
+            let (s_tx, s_rx) = oneshot::channel();
+            tx.send((key, s_tx)).await.unwrap();
+            slow_rxs.push(s_rx);
+        }
+        tokio::task::yield_now().await;
+
+        // Cached hit MUST return immediately even when all 16 permits are saturated.
+        let (hit_tx, hit_rx) = oneshot::channel();
+        tx.send((cached_key, hit_tx)).await.unwrap();
+        let hit_res = tokio::time::timeout(Duration::from_secs(2), hit_rx)
+            .await
+            .expect("cache hit was blocked by saturated verification permits")
+            .unwrap();
+        assert!(hit_res.is_ok());
+
+        gate.notify_waiters();
+        for s_rx in slow_rxs {
+            let res = tokio::time::timeout(Duration::from_secs(2), s_rx)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(matches!(res, Err(BridgeError::TxNotFound)));
+        }
+        handle.abort();
     }
 }
