@@ -57,7 +57,7 @@ pub struct TokensDepositedEvent {
 
 impl TokensDepositedEvent {
     pub fn amount_human(&self) -> String {
-        format!("{:.4}", self.amount as f64 / 1e8)
+        crate::telegram::format_token_amount(self.amount, self.token_id)
     }
 }
 
@@ -76,9 +76,7 @@ pub struct TokensClaimedEvent {
 
 impl TokensClaimedEvent {
     pub fn amount_human(&self) -> String {
-        // USDT has 6 decimals on EVM
-        let decimals = if self.token_id == 3 { 6 } else { 8 };
-        format!("{:.4}", self.amount as f64 / 10f64.powi(decimals))
+        crate::telegram::format_token_amount(self.amount, self.token_id)
     }
 }
 

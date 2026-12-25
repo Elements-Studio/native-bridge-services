@@ -422,7 +422,7 @@ impl TelegramNotifier {
         let source_chain = get_chain_name(transfer.source_chain_id);
         let dest_chain = get_chain_name(transfer.destination_chain_id);
         let token = get_token_name(transfer.token_id);
-        let amount_human = format!("{:.4}", transfer.amount as f64 / 1e8);
+        let amount_human = crate::telegram::format_token_amount(transfer.amount, transfer.token_id);
         let mentions = self.build_mention_text();
 
         let message = format!(

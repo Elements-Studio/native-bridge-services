@@ -336,20 +336,31 @@ fn test_paired_message_config_defaults() {
 
 #[test]
 fn test_tokens_deposited_amount_human() {
-    let event = TokensDepositedEvent {
-        source_chain_id: 12,
-        nonce: 1,
-        destination_chain_id: 2,
-        token_id: 3,
-        amount: 100_000_000, // 1.0 in bridge format (8 decimals)
+    let usdt_event = TokensDepositedEvent {
+        source_chain_id: 10,
+        nonce: 16,
+        destination_chain_id: 0,
+        token_id: 4, // USDT with 6 decimals
+        amount: 4_955_790,
         sender_address: "0xsender".to_string(),
         recipient_address: "0xrecipient".to_string(),
         tx_hash: "0xabcd".to_string(),
         block_number: 100,
     };
+    assert_eq!(usdt_event.amount_human(), "4.9558");
 
-    let human = event.amount_human();
-    assert!(human.contains("1."));
+    let eth_event = TokensDepositedEvent {
+        source_chain_id: 12,
+        nonce: 1,
+        destination_chain_id: 2,
+        token_id: 2, // ETH with 8 decimals
+        amount: 100_000_000,
+        sender_address: "0xsender".to_string(),
+        recipient_address: "0xrecipient".to_string(),
+        tx_hash: "0xabcd".to_string(),
+        block_number: 100,
+    };
+    assert_eq!(eth_event.amount_human(), "1.0000");
 }
 
 #[test]
@@ -358,16 +369,15 @@ fn test_tokens_claimed_amount_human() {
         source_chain_id: 2,
         nonce: 1,
         destination_chain_id: 12,
-        token_id: 3,       // USDT with 6 decimals on EVM
-        amount: 1_000_000, // 1.0 USDT
+        token_id: 4,       // USDT with 6 decimals
+        amount: 4_955_790, // 4.95579 USDT
         sender_address: "0xsender".to_string(),
         recipient_address: "0xrecipient".to_string(),
         tx_hash: "0xabcd".to_string(),
         block_number: 100,
     };
 
-    let human = event.amount_human();
-    assert!(human.contains("1."));
+    assert_eq!(event.amount_human(), "4.9558");
 }
 
 // ============================================================================

@@ -364,7 +364,7 @@ impl TelegramNotifier {
                 let source_chain = get_chain_name(*source_chain_id);
                 let dest_chain = get_chain_name(*destination_chain_id);
                 let token = get_token_name(*token_id);
-                let amount_human = format!("{:.4}", *amount as f64 / 1e8);
+                let amount_human = format_token_amount(*amount, *token_id);
 
                 format!(
                     "<b>[Starcoin Bridge]</b> {}\n\
@@ -404,9 +404,7 @@ impl TelegramNotifier {
                 let source_chain = get_chain_name(*source_chain_id);
                 let dest_chain = get_chain_name(*destination_chain_id);
                 let token = get_token_name(*token_id);
-                // USDT has 6 decimals on EVM
-                let decimals = if *token_id == 3 { 6 } else { 8 };
-                let amount_human = format!("{:.4}", *amount as f64 / 10f64.powi(decimals));
+                let amount_human = format_token_amount(*amount, *token_id);
 
                 format!(
                     "<b>[Starcoin Bridge]</b> {}\n\
@@ -559,7 +557,7 @@ impl TelegramNotifier {
                 let source_chain = get_chain_name(*source_chain_id);
                 let dest_chain = get_chain_name(*destination_chain_id);
                 let token = get_token_name(*token_id);
-                let amount_human = format!("{:.4}", *amount as f64 / 1e8);
+                let amount_human = format_token_amount(*amount, *token_id);
 
                 format!(
                     "<b>[Starcoin Bridge]</b> {}\n\
@@ -771,6 +769,20 @@ fn get_token_name(token_id: u8) -> &'static str {
     }
 }
 
+/// Bridge token decimals matching on-chain Treasury metadata:
+/// USDC (3) and USDT (4) use 6 decimals; other tokens use 8 decimals.
+pub fn token_decimals(token_id: u8) -> i32 {
+    match token_id {
+        3 | 4 => 6,
+        _ => 8,
+    }
+}
+
+/// Format a raw bridge token amount into a human-readable 4-decimal string.
+pub fn format_token_amount(amount: u64, token_id: u8) -> String {
+    format!("{:.4}", amount as f64 / 10f64.powi(token_decimals(token_id)))
+}
+
 /// Create BridgeNotifyEvent(s) from a finalized TransferRecord.
 ///
 /// This is used by finalize_and_persist_records paths where events transition
@@ -887,5 +899,63 @@ mod tests {
     fn test_token_name() {
         assert_eq!(get_token_name(4), "USDT");
         assert_eq!(get_token_name(1), "STC");
+    }
+
+    #[test]
+    fn test_format_token_amount_by_token_id() {
+        // USDT (4) and USDC (3) use 6 decimals
+        assert_eq!(format_token_amount(4_955_790, 4), "4.9558");
+        assert_eq!(format_token_amount(1_000_000, 3), "1.0000");
+        // 8-decimal tokens (e.g., BTC=1, ETH=2)
+        assert_eq!(format_token_amount(100_000_000, 2), "1.0000");
+        assert_eq!(format_token_amount(0, 4), "0.0000");
+    }
+
+    #[test]
+    fn test_format_message_uses_token_decimals_for_deposit_approval_claim() {
+        let notifier = TelegramNotifier::new(TelegramConfig::default());
+
+        let deposit = BridgeNotifyEvent::Deposit {
+            source_chain_id: 10,
+            destination_chain_id: 0,
+            nonce: 16,
+            token_id: 4,
+            amount: 4_955_790,
+            sender_address: "0xc93249cfe003c28fe908122dd3b8e8a3b55e1220".to_string(),
+            recipient_address: "0xfdac3a3709cff78a4326830a11323ca4".to_string(),
+            tx_hash: "0x8c1d".to_string(),
+            block_number: 26704444,
+        };
+        assert!(notifier
+            .format_event_message(NotifyChain::Eth, &deposit, true)
+            .contains("<b>Amount:</b> 4.9558\n"));
+
+        let approval = BridgeNotifyEvent::Approval {
+            source_chain_id: 10,
+            destination_chain_id: 0,
+            nonce: 16,
+            token_id: 4,
+            amount: 4_955_790,
+            recipient_address: "0xfdac3a3709cff78a4326830a11323ca4".to_string(),
+            tx_hash: "0xabcd".to_string(),
+            block_number: 34320000,
+        };
+        assert!(notifier
+            .format_event_message(NotifyChain::Starcoin, &approval, true)
+            .contains("<b>Amount:</b> 4.9558\n"));
+
+        let claim = BridgeNotifyEvent::Claim {
+            source_chain_id: 10,
+            destination_chain_id: 0,
+            nonce: 16,
+            token_id: 4,
+            amount: 4_955_790,
+            recipient_address: "0xfdac3a3709cff78a4326830a11323ca4".to_string(),
+            tx_hash: "0xef01".to_string(),
+            block_number: 34320001,
+        };
+        assert!(notifier
+            .format_event_message(NotifyChain::Starcoin, &claim, true)
+            .contains("<b>Amount:</b> 4.9558\n"));
     }
 }
